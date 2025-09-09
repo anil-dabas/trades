@@ -1,0 +1,51 @@
+database:
+  host: localhost
+  port: 5432
+  user: trades_user
+  password: trades_password
+  name: trades_db
+  sslmode: disable
+
+redis:
+  host: localhost
+  port: 6379
+  password: ""
+  db: 0
+
+server:
+  port: 8080
+  mode: debug
+
+migration:
+  path: ./migrations
+
+data_ingestion:
+  mock_data_enabled: true
+  symbols:
+    - "BTC-PERP"
+    - "ETH-PERP"
+    - "SOL-PERP"
+  mock_data_count: 100
+
+api:
+  valid_intervals:
+    - "1m"
+    - "5m"
+    - "15m"
+    - "1h"
+  default_interval: "1m"
+
+trading:
+  max_trades_per_request: 50
+  redis_cache_minutes: 10
+  max_trades_in_redis: 1000
+  mock_data_base_price: 50000.0
+  mock_data_price_variation: 1000.0
+  mock_data_max_size: 10.0
+  mock_data_hours_back: 24
+
+intervals:
+  "1m": 1
+  "5m": 5
+  "15m": 15
+  "1h": 60
