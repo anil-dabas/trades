@@ -27,7 +27,7 @@ func InitServices(db *gorm.DB, sqlDB *sql.DB, redisClient *redis.Client, cfg *co
 	// Initialize services
 	redisService := service.NewRedisService(redisClient)
 	tradeService := service.NewTradeService(repo, redisService, cfg)
-	candleService := service.NewCandleService(repo, cfg)
+	candleService := service.NewCandleService(repo, redisService, cfg)
 	dataIngestionService := service.NewDataIngestionService(tradeService, cfg)
 
 	// Initialize handlers
