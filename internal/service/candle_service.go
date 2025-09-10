@@ -30,82 +30,96 @@ func NewCandleService(tradeRepo repository.TradeRepository, redisService *RedisS
 
 // GetCandles generates candles on-demand from trades for a symbol and interval
 func (s *CandleService) GetCandles(ctx context.Context, symbol, interval string) ([]models.CandleResponse, error) {
-	// Validate interval using configuration
-	if !s.isValidInterval(interval) {
-		return nil, appErrors.InvalidInterval(interval)
+	if err := s.validateRequest(symbol, interval); err != nil {
+		return nil, err
 	}
 
-	// Calculate time range based on interval and Redis cache duration
-	intervalDuration := s.getIntervalDuration(interval)
-	redisCacheDuration := time.Duration(s.config.Trading.RedisCacheMinutes) * time.Minute
-
-	// Calculate time range for the request
-	now := time.Now()
-	startTime := now.Add(-redisCacheDuration)
-
-	var allTrades []models.TradeResponse
-	var err error
-
-	// If interval duration is less than Redis cache duration, use Redis only
-	if intervalDuration < redisCacheDuration {
-		allTrades, err = s.getRecentTradesFromRedis(ctx, symbol, startTime.UnixMilli())
-		if err != nil {
-			// If Redis fails, fall back to database
-			allTrades, err = s.getTradesFromDBWithTimeRange(ctx, symbol, startTime.UnixMilli(), now.UnixMilli())
-		}
-	} else {
-		// If interval duration is greater than Redis cache duration, use both Redis and DB
-		var recentTrades, olderTrades []models.TradeResponse
-		var wg sync.WaitGroup
-		var recentErr, olderErr error
-
-		wg.Add(2)
-
-		// Get recent trades from Redis
-		go func() {
-			defer wg.Done()
-			recentTrades, recentErr = s.getRecentTradesFromRedis(ctx, symbol, startTime.UnixMilli())
-		}()
-
-		// Get older trades from database with time range filtering
-		go func() {
-			defer wg.Done()
-			olderTrades, olderErr = s.getTradesFromDBWithTimeRange(ctx, symbol, startTime.UnixMilli(), now.UnixMilli())
-		}()
-
-		wg.Wait()
-
-		// Handle errors - if both fail, return error
-		if recentErr != nil && olderErr != nil {
-			return nil, fmt.Errorf("failed to get trades from both Redis and DB: recent=%v, older=%v", recentErr, olderErr)
-		}
-
-		// Combine trades (older first, then recent)
-		allTrades = append(olderTrades, recentTrades...)
-	}
-
+	trades, err := s.fetchTradesForCandles(ctx, symbol, interval)
 	if err != nil {
 		return nil, err
 	}
 
-	if len(allTrades) == 0 {
+	if len(trades) == 0 {
 		return []models.CandleResponse{}, nil
 	}
 
-	// Calculate candles with optimized single-pass algorithm
-	candles := s.calculateCandlesOptimized(allTrades, interval, startTime.UnixMilli())
+	return s.calculateCandles(trades, interval), nil
+}
 
-	return candles, nil
+// validateRequest validates the symbol and interval parameters
+func (s *CandleService) validateRequest(symbol, interval string) error {
+	if symbol == "" {
+		return fmt.Errorf("symbol cannot be empty")
+	}
+	if !s.isValidInterval(interval) {
+		return appErrors.InvalidInterval(interval)
+	}
+	return nil
+}
+
+// fetchTradesForCandles fetches trades using the optimal strategy based on interval
+func (s *CandleService) fetchTradesForCandles(ctx context.Context, symbol, interval string) ([]models.TradeResponse, error) {
+	intervalDuration := s.getIntervalDuration(interval)
+	redisCacheDuration := time.Duration(s.config.Trading.RedisCacheMinutes) * time.Minute
+	now := time.Now()
+	startTime := now.Add(-redisCacheDuration)
+
+	// Use Redis only for intervals shorter than cache duration
+	if intervalDuration < redisCacheDuration {
+		return s.fetchTradesFromRedis(ctx, symbol, startTime.UnixMilli())
+	}
+
+	// Use Redis + DB for longer intervals
+	return s.fetchTradesFromRedisAndDB(ctx, symbol, startTime.UnixMilli(), now.UnixMilli())
+}
+
+// fetchTradesFromRedis gets trades from Redis with fallback to DB
+func (s *CandleService) fetchTradesFromRedis(ctx context.Context, symbol string, startTime int64) ([]models.TradeResponse, error) {
+	trades, err := s.getRecentTradesFromRedis(ctx, symbol, startTime)
+	if err != nil {
+		// Fallback to database if Redis fails
+		return s.getTradesFromDBWithTimeRange(ctx, symbol, startTime, time.Now().UnixMilli())
+	}
+	return trades, nil
+}
+
+// fetchTradesFromRedisAndDB gets trades from both Redis and DB in parallel
+func (s *CandleService) fetchTradesFromRedisAndDB(ctx context.Context, symbol string, startTime, endTime int64) ([]models.TradeResponse, error) {
+	var recentTrades, olderTrades []models.TradeResponse
+	var wg sync.WaitGroup
+	var recentErr, olderErr error
+
+	wg.Add(2)
+
+	// Fetch recent trades from Redis
+	go func() {
+		defer wg.Done()
+		recentTrades, recentErr = s.getRecentTradesFromRedis(ctx, symbol, startTime)
+	}()
+
+	// Fetch older trades from database
+	go func() {
+		defer wg.Done()
+		olderTrades, olderErr = s.getTradesFromDBWithTimeRange(ctx, symbol, startTime, endTime)
+	}()
+
+	wg.Wait()
+
+	// Handle errors - if both fail, return error
+	if recentErr != nil && olderErr != nil {
+		return nil, fmt.Errorf("failed to get trades from both Redis and DB: recent=%v, older=%v", recentErr, olderErr)
+	}
+
+	// Combine trades (older first, then recent)
+	return append(olderTrades, recentTrades...), nil
 }
 
 // getRecentTradesFromRedis gets recent trades from Redis within time range
 func (s *CandleService) getRecentTradesFromRedis(ctx context.Context, symbol string, startTime int64) ([]models.TradeResponse, error) {
 	key := fmt.Sprintf("trades:%s", symbol)
-
-	// Get all trades for this symbol from Redis
 	tradeData, err := s.redisService.client.LRange(ctx, key, 0, -1).Result()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to get trades from Redis: %w", err)
 	}
 
 	var trades []models.TradeResponse
@@ -114,14 +128,11 @@ func (s *CandleService) getRecentTradesFromRedis(ctx context.Context, symbol str
 		if err := json.Unmarshal([]byte(data), &trade); err != nil {
 			continue // Skip invalid data
 		}
-
-		// Only include trades within the time range
 		if trade.Timestamp >= startTime {
 			trades = append(trades, trade)
 		}
 	}
 
-	// Trades from Redis are already in chronological order (oldest first)
 	return trades, nil
 }
 
@@ -130,47 +141,62 @@ func (s *CandleService) getTradesFromDBWithTimeRange(ctx context.Context, symbol
 	return s.tradeRepo.GetTradesBySymbolAndTimeRange(ctx, symbol, startTime, endTime, 1000)
 }
 
-// calculateCandlesOptimized calculates candles with single-pass algorithm and no redundant sorting
-func (s *CandleService) calculateCandlesOptimized(trades []models.TradeResponse, interval string, startTime int64) []models.CandleResponse {
-	// Create a map to store candles by interval timestamp
+// calculateCandles calculates candles with single-pass algorithm and no redundant sorting
+func (s *CandleService) calculateCandles(trades []models.TradeResponse, interval string) []models.CandleResponse {
+	candlesMap := s.buildCandlesMap(trades, interval)
+	return s.convertCandlesMapToSlice(candlesMap)
+}
+
+// buildCandlesMap creates a map of candles by interval timestamp using single-pass algorithm
+func (s *CandleService) buildCandlesMap(trades []models.TradeResponse, interval string) map[int64]*models.CandleResponse {
 	candlesMap := make(map[int64]*models.CandleResponse)
 
-	// Single pass through trades to calculate OHLCV
 	for _, trade := range trades {
 		intervalTimestamp := s.calculateIntervalTimestamp(trade.Timestamp, interval)
-
-		// Get or create candle for this interval
-		candle, exists := candlesMap[intervalTimestamp]
-		if !exists {
-			candle = &models.CandleResponse{
-				Timestamp: intervalTimestamp,
-				Open:      trade.Price,
-				High:      trade.Price,
-				Low:       trade.Price,
-				Close:     trade.Price,
-				Volume:    0,
-			}
-			candlesMap[intervalTimestamp] = candle
-		}
-
-		// Update OHLCV in single pass
-		if trade.Price > candle.High {
-			candle.High = trade.Price
-		}
-		if trade.Price < candle.Low {
-			candle.Low = trade.Price
-		}
-		candle.Close = trade.Price // Last trade in interval becomes close
-		candle.Volume += trade.Size
+		candle := s.getOrCreateCandle(candlesMap, intervalTimestamp, trade.Price)
+		s.updateCandleOHLCV(candle, trade.Price, trade.Size)
 	}
 
-	// Convert map to slice and sort by timestamp
-	var candles []models.CandleResponse
+	return candlesMap
+}
+
+// getOrCreateCandle gets existing candle or creates new one for the interval
+func (s *CandleService) getOrCreateCandle(candlesMap map[int64]*models.CandleResponse, timestamp int64, price float64) *models.CandleResponse {
+	if candle, exists := candlesMap[timestamp]; exists {
+		return candle
+	}
+
+	candle := &models.CandleResponse{
+		Timestamp: timestamp,
+		Open:      price,
+		High:      price,
+		Low:       price,
+		Close:     price,
+		Volume:    0,
+	}
+	candlesMap[timestamp] = candle
+	return candle
+}
+
+// updateCandleOHLCV updates the OHLCV values for a candle
+func (s *CandleService) updateCandleOHLCV(candle *models.CandleResponse, price, size float64) {
+	if price > candle.High {
+		candle.High = price
+	}
+	if price < candle.Low {
+		candle.Low = price
+	}
+	candle.Close = price // Last trade in interval becomes close
+	candle.Volume += size
+}
+
+// convertCandlesMapToSlice converts candles map to sorted slice
+func (s *CandleService) convertCandlesMapToSlice(candlesMap map[int64]*models.CandleResponse) []models.CandleResponse {
+	candles := make([]models.CandleResponse, 0, len(candlesMap))
 	for _, candle := range candlesMap {
 		candles = append(candles, *candle)
 	}
 
-	// Single sort operation for final candles
 	sort.Slice(candles, func(i, j int) bool {
 		return candles[i].Timestamp < candles[j].Timestamp
 	})
@@ -201,6 +227,5 @@ func (s *CandleService) getIntervalDuration(interval string) time.Duration {
 	if durationMinutes, exists := s.config.Intervals[interval]; exists {
 		return time.Duration(durationMinutes) * time.Minute
 	}
-	// Default to 1 minute if interval not found
-	return time.Minute
+	return time.Minute // Default to 1 minute
 }
